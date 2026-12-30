@@ -50,6 +50,7 @@ MARKETING_RE = re.compile(
     r"公司标志|标志替代|LOGO|企业标识",
     re.I,
 )
+MARKETING_RE = re.compile(MARKETING_RE.pattern + r"|\u51fa\u81ea|qunideppt|\u5fae\u4fe1\u516c\u4f17\u53f7", re.I)
 EN_FILLER_RE = re.compile(
     r"content\s*title|your\s*(title|text)\s*here|insert\s*(title|text)|click\s*(to|here)|sample\s*text|text\s*title|placeholder|\bLOREM\b", re.I)
 
@@ -399,30 +400,69 @@ def row_label(row: list[ShapeInfo]) -> ShapeInfo | None:
 # ---------------------------------------------------------------- text writing
 
 def _fill_paragraphs(tf, values: list[str]) -> None:
+    """Swap text only: keep the template's run/paragraph formatting intact.
+
+    Extra paragraphs clone the first paragraph's pPr and the first run's rPr
+    verbatim, so font, colour, size, spacing and east-asian typefaces all stay
+    as the designer set them."""
     if not values:
         return
+    from copy import deepcopy
+    ns_a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     existing = list(tf.paragraphs)
     first = existing[0]
-    template_run = first.runs[0] if first.runs else None
+    last = existing[-1]
+    def _take(para, tag):
+        if para.runs:
+            node = para.runs[0]._r.find(ns_a + tag)
+            return deepcopy(node) if node is not None else None
+        return None
+    template_rPr = _take(last, "rPr") or _take(first, "rPr")
+    template_pPr = None
+    ppr_node = last._p.find(ns_a + "pPr")
+    if ppr_node is not None:
+        template_pPr = deepcopy(ppr_node)
+
+    def apply_run_format(run) -> None:
+        if template_rPr is None:
+            return
+        node = run._r.find(ns_a + "rPr")
+        if node is not None:
+            run._r.remove(node)
+        run._r.insert(0, deepcopy(template_rPr))
+
+    def apply_para_format(para) -> None:
+        if template_pPr is None:
+            return
+        node = para._p.find(ns_a + "pPr")
+        if node is not None:
+            para._p.remove(node)
+        para._p.insert(0, deepcopy(template_pPr))
+
+    def write_paragraph(para, value: str) -> None:
+        segments = value.replace("\r\n", "\n").replace("\n", "\v").replace("\v", "\x0b").replace("\x0b", "\v").split("\v")
+        runs = list(para.runs)
+        if runs:
+            head = runs[0]
+            for extra in runs[1:]:
+                extra._r.getparent().remove(extra._r)
+        else:
+            head = para.add_run()
+            apply_run_format(head)
+        head.text = segments[0]
+        for seg in segments[1:]:
+            para.add_line_break()
+            run = para.add_run()
+            run.text = seg
+            apply_run_format(run)
+
     for i, value in enumerate(values):
         if i < len(existing):
-            para = existing[i]
-            runs = list(para.runs)
-            if runs:
-                runs[0].text = value
-                for extra in runs[1:]:
-                    extra.text = ""
-            else:
-                para.add_run().text = value
+            write_paragraph(existing[i], value)
         else:
             para = tf.add_paragraph()
-            run = para.add_run()
-            run.text = value
-            if template_run is not None:
-                if template_run.font.size is not None:
-                    run.font.size = template_run.font.size
-                run.font.bold = template_run.font.bold
-                run.font.name = template_run.font.name
+            apply_para_format(para)
+            write_paragraph(para, value)
     for para in list(tf.paragraphs)[len(values):]:
         para._p.getparent().remove(para._p)
 
@@ -431,7 +471,7 @@ def _text_width_em(text: str) -> float:
     return sum(1.08 if ord(c) > 0x2E80 else 0.56 for c in text)
 
 
-def fit_font(tf, slot: ShapeInfo, floor: float = 0.5) -> float:
+def fit_font(tf, slot: ShapeInfo, floor: float = 0.5, grow: bool = True) -> float:
     """Shrink runs until the text fits; returns the scale actually used."""
     if slot.max_pt <= 0:
         return 1.0
@@ -442,7 +482,11 @@ def fit_font(tf, slot: ShapeInfo, floor: float = 0.5) -> float:
     orig_lines = max(1, len([p for p in slot.paragraphs if p.strip()]))
     # never let text grow past the footprint the original text block occupied:
     # template boxes are often much taller than the text they actually hold
-    usable_h = min(max(slot.height - 2, 14), orig_lines * slot.max_pt * 1.35)
+    if not grow:
+        # fidelity mode: the box itself is the budget, not the old placeholder's line count
+        usable_h = max(slot.height - 4, 14)
+    else:
+        usable_h = min(max(slot.height - 2, 14), orig_lines * slot.max_pt * 1.35)
     best = slot.max_pt
     size = slot.max_pt
     for _ in range(18):
@@ -451,7 +495,9 @@ def fit_font(tf, slot: ShapeInfo, floor: float = 0.5) -> float:
             em = max(_text_width_em(line), 1.0)
             cpl = max(usable_w / size, 1.0)
             need += max(1, math.ceil(em / cpl)) * size * 1.32
-        if need <= usable_h + 1.0:
+        # leave a little vertical margin: the glyph estimate is optimistic and a
+        # line that just barely fits often clips or pushes the frame
+        if need <= usable_h * 0.95 + 1.0:
             break
         if best <= slot.max_pt * floor:
             break
@@ -459,6 +505,8 @@ def fit_font(tf, slot: ShapeInfo, floor: float = 0.5) -> float:
         size = best
     ratio = best / slot.max_pt
     if ratio >= 0.995:
+        if not grow:
+            return 1.0
         # short text in a big frame looks lost on airy minimal templates: grow it
         # (never past the frame, and never past a sane reading size)
         live = [p.text for p in tf.paragraphs if p.text.strip()]
@@ -481,7 +529,10 @@ def fit_font(tf, slot: ShapeInfo, floor: float = 0.5) -> float:
         return 1.0
     for para in tf.paragraphs:
         for run in para.runs:
-            run.font.size = Pt(round(best, 1))
+            if run.font.size is not None:
+                run.font.size = Pt(round(run.font.size.pt * ratio, 1))
+            else:
+                run.font.size = Pt(round(best, 1))
     return ratio
 
 
@@ -593,9 +644,9 @@ def fit_to_plate(shape, slot: ShapeInfo, slide) -> None:
     slot.height = h - 2 * inset_y
 
 
-def paint_text(tf, slot: ShapeInfo, values: list[str]) -> float:
+def paint_text(tf, slot: ShapeInfo, values: list[str], grow: bool = True) -> float:
     _fill_paragraphs(tf, values)
-    return fit_font(tf, slot)
+    return fit_font(tf, slot, grow=grow)
 
 
 TRANSITION_TAGS = (
@@ -982,7 +1033,7 @@ def page_complexity(slide) -> float:
     return round(score, 1)
 
 
-def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict, theme: dict) -> dict:
+def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict, theme: dict, strict: bool = True) -> dict:
     shapes = {sh.shape_id: sh for sh in _iter_text_shapes(slide.shapes)}
     roles = role_map(slots)
     theme = dict(theme)
@@ -990,6 +1041,7 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
     used: set[int] = set()
 
     explicit = {int(k): v for k, v in (page.get("slots") or {}).items()}
+    sizes = {int(k): float(v) for k, v in (page.get("sizes") or {}).items()}
     for sid, value in explicit.items():
         shape = shapes.get(sid)
         if shape is None:
@@ -997,12 +1049,16 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
         slot = next((s for s in slots if s.shape_id == sid), None)
         if slot is None:
             continue
-        if ptype == "cover" and slot.max_pt >= 40 and slot.width < 420:
+        if not strict and ptype == "cover" and slot.max_pt >= 40 and slot.width < 420:
             widen_headline(shape, slot, emu2pt(slide.part.package.presentation_part.presentation.slide_width))
             slot.width = emu2pt(shape.width)
-            slot.left = emu2pt(shape.left)
-        paint_text(shape.text_frame, slot, value if isinstance(value, list) else [value])
-        if ptype not in ("cover", "ending") and ensure_readable(shape.text_frame, slot, slide, theme):
+            slot.left = emu2pt(slide.part.package.presentation_part.presentation.slide_width * 0 + emu2pt(shape.left))
+        paint_text(shape.text_frame, slot, value if isinstance(value, list) else [value], grow=not strict)
+        if sid in sizes:
+            for para in shape.text_frame.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(sizes[sid])
+        if not strict and ptype not in ("cover", "ending") and ensure_readable(shape.text_frame, slot, slide, theme):
             report["recolored"] += 1
         used.add(sid)
 
@@ -1029,11 +1085,12 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
             report["blanked"] += 1
 
     if title and headline is not None and not has_furniture:
-        if ptype in ("cover", "content", "dense", "ending"):
+        if not strict and ptype in ("cover", "content", "dense", "ending"):
             widen_headline(shapes[headline.shape_id], headline, slide_w)
-        paint_text(shapes[headline.shape_id].text_frame, headline, [title])
-        normalize_alignment(shapes[headline.shape_id])
-        if ptype not in ("cover", "ending") and ensure_readable(
+        paint_text(shapes[headline.shape_id].text_frame, headline, [title], grow=not strict)
+        if not strict:
+            normalize_alignment(shapes[headline.shape_id])
+        if not strict and ptype not in ("cover", "ending") and ensure_readable(
             shapes[headline.shape_id].text_frame, headline, slide, theme
         ):
             report["recolored"] += 1
@@ -1096,13 +1153,13 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
                 if i >= len(rows):
                     break
                 label = row_label(rows[i])
-                paint_text(shapes[label.shape_id].text_frame, label, [value])
-                if ensure_readable(shapes[label.shape_id].text_frame, label, slide, theme):
+                paint_text(shapes[label.shape_id].text_frame, label, [value], grow=not strict)
+                if not strict and ensure_readable(shapes[label.shape_id].text_frame, label, slide, theme):
                     report["recolored"] += 1
                 used.add(label.shape_id)
                 report["filled"] += 1
             extra = rows[len(body):]
-            if consistent and extra and len(extra) <= 4:
+            if consistent and extra and len(extra) <= 4 and not strict:
                 for row in extra:
                     drop_row(slide, shapes, slots, row, used, report)
                 extra = []
@@ -1137,7 +1194,7 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
             if i >= len(body):
                 break
             shape = shapes[slot.shape_id]
-            ratio = paint_text(shape.text_frame, slot, [body[i]])
+            ratio = paint_text(shape.text_frame, slot, [body[i]], grow=not strict)
             eff_pt = slot.max_pt * ratio
             # a one-line caption in a short box is fine; a squeezed paragraph is not
             per_line = max((slot.width - 6) / max(eff_pt, 1.0), 1.0)
@@ -1150,7 +1207,7 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
                 blank(shape)
                 report["blanked"] += 1
                 continue
-            if ensure_readable(shape.text_frame, slot, slide, theme):
+            if not strict and ensure_readable(shape.text_frame, slot, slide, theme):
                 report["recolored"] += 1
             used.add(slot.shape_id)
             report["filled"] += 1
@@ -1163,8 +1220,8 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
                 if slot.shape_id in used:
                     continue
                 shape = shapes[slot.shape_id]
-                paint_text(shape.text_frame, slot, [body[i]])
-                if ensure_readable(shape.text_frame, slot, slide, theme):
+                paint_text(shape.text_frame, slot, [body[i]], grow=not strict)
+                if not strict and ensure_readable(shape.text_frame, slot, slide, theme):
                     report["recolored"] += 1
                 used.add(slot.shape_id)
                 report["filled"] += 1
@@ -1174,17 +1231,18 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
             hosts = [s for s in pool if s.shape_id in used and s.height >= 60 and s.width >= 200]
             if hosts:
                 host = max(hosts, key=lambda s: s.area)
-                paint_text(shapes[host.shape_id].text_frame, host, list(rest))
-                fit_font(shapes[host.shape_id].text_frame, host, floor=0.5)
+                paint_text(shapes[host.shape_id].text_frame, host, list(rest), grow=not strict)
+                fit_font(shapes[host.shape_id].text_frame, host, floor=0.5, grow=not strict)
                 report["filled"] += len(rest)
 
-    for sid in list(used):
-        if sid in shapes:
-            stabilize_text(shapes[sid])
+    if not strict:
+        for sid in list(used):
+            if sid in shapes:
+                stabilize_text(shapes[sid])
 
     # a numbered/bulleted list that got fewer items than it has rows: drop the
     # spare rows instead of leaving "04 / 05" hanging with no text
-    if ptype in ("dense", "content") and body and page.get("type") != "toc":
+    if ptype in ("dense", "content") and body and page.get("type") != "toc" and not strict:
         extras = pre_rows[len(body):] if len(pre_rows) > len(body) else []
         if rows_aligned and extras and len(extras) <= 6 and report["filled"] >= len(body):
             for row in extras:
@@ -1199,8 +1257,8 @@ def fill_page(slide, slots: list[ShapeInfo], page: dict, ptype: str, meta: dict,
             report["blanked"] += 1
             continue
         if year and title_capacity(slot, 0.8) >= 4:
-            paint_text(shapes[slot.shape_id].text_frame, slot, [str(year)])
-            if ensure_readable(shapes[slot.shape_id].text_frame, slot, slide, theme):
+            paint_text(shapes[slot.shape_id].text_frame, slot, [str(year)], grow=not strict)
+            if not strict and ensure_readable(shapes[slot.shape_id].text_frame, slot, slide, theme):
                 report["recolored"] += 1
         else:
             blank(shapes[slot.shape_id])
@@ -1248,6 +1306,7 @@ def cmd_fill(args) -> int:
         by_type.setdefault(ptype, []).append(idx)
     fallback = [i for i in inventory if inventory[i][0] in ("content", "dense")]
     meta = {"year": plan.get("year")}
+    strict = bool(plan.get("strict", True))
 
     chosen: list[tuple[int, dict]] = []
     used: set[int] = set()
@@ -1298,7 +1357,7 @@ def cmd_fill(args) -> int:
     for n, (src_idx, page) in enumerate(chosen, 1):
         slide = slides[src_idx - 1]
         ptype, slots = inventory[src_idx]
-        report = fill_page(slide, slots, page, ptype, meta, theme)
+        report = fill_page(slide, slots, page, ptype, meta, theme, strict=strict)
         print(
             f"p{n:>2} <- slide {src_idx:>2} [{ptype:<7}] filled={report['filled']} "
             f"blanked={report['blanked']} removed={report['removed']} recy={report['recolored']} "
